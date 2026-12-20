@@ -1,0 +1,33 @@
+# Run from this directory after copying server.env.example to server.env.
+services:
+  tsubasa-tun:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    restart: unless-stopped
+    stop_grace_period: 30s
+    env_file:
+      - server.env
+    command:
+      - -mode
+      - server
+      - -listen
+      - :${TSUBASA_PORT:-15300}
+      - -tun-addr
+      - 10.9.0.1/24
+      - -gateway
+      - -fec
+      - -obfs
+      - -streams
+    ports:
+      - "${TSUBASA_HOST_IP:-127.0.0.1}:${TSUBASA_PORT:-15300}:${TSUBASA_PORT:-15300}/udp"
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_ADMIN
+    security_opt:
+      - no-new-privileges:true
+    sysctls:
+      net.ipv4.ip_forward: "1"

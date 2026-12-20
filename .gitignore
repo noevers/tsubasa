@@ -21,3 +21,5 @@
 /logo/
 /.scratch/
 /pathbench-results/
+/deploy/docker/server.env
+/deploy/docker/generated/

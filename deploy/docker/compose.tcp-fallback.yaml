@@ -1,0 +1,19 @@
+# Optional TCP fallback for networks where UDP is blocked or badly shaped.
+# Keep compose.yaml as the base so the normal deployment remains UDP-only.
+services:
+  tsubasa-tun:
+    command:
+      - -mode
+      - server
+      - -listen
+      - :${TSUBASA_PORT:-15300}
+      - -tcp-listen
+      - :${TSUBASA_PORT:-15300}
+      - -tun-addr
+      - 10.9.0.1/24
+      - -gateway
+      - -fec
+      - -obfs
+      - -streams
+    ports:
+      - "${TSUBASA_HOST_IP:-0.0.0.0}:${TSUBASA_PORT:-15300}:${TSUBASA_PORT:-15300}/tcp"
