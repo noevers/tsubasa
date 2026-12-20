@@ -227,6 +227,8 @@ config file (`tsubasa-tun -config FILE`), each line explained, with the
 client's `yamabiko.toml` that goes with it; `deploy/systemd/` has a unit to
 keep it running.
 
+To run this exit in Docker Compose, see [`deploy/docker/`](deploy/docker/README.md).
+
 ## The programs
 
 | program | where it runs | what it does |

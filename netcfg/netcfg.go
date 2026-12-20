@@ -179,8 +179,10 @@ func setupGateway4(tunSubnet string) (func(), error) {
 	if b, e := os.ReadFile("/proc/sys/net/ipv4/ip_forward"); e == nil {
 		prevFwd = strings.TrimSpace(string(b))
 	}
-	if e := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run(); e != nil {
-		return nil, fmt.Errorf("enable ip_forward: %w", e)
+	if prevFwd != "1" {
+		if e := exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run(); e != nil {
+			return nil, fmt.Errorf("enable ip_forward: %w", e)
+		}
 	}
 	if _, e := exec.LookPath("iptables"); e != nil {
 		// No iptables command here: the same NAT with nft, in a table of its own.
