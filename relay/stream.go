@@ -16,6 +16,7 @@ import (
 
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/quicconn"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 	"github.com/AFK-in-RL/tsubasa/tun"
@@ -146,6 +147,7 @@ type StreamServer struct {
 	hub         *tunHub       // dual UDP+TCP mode: share one TUN demuxer with the UDP server
 	single      chan struct{} // non-nil for the single-client TUN constructor
 	beat        time.Duration // keepalive interval override (see startStreamPulse); tests set it
+	reality     *streamconn.RealityServerConfig
 }
 
 // NewStreamServer is a proxy-mode stream server: each session's payloads are
@@ -217,6 +219,13 @@ func (s *StreamServer) serve(ctx context.Context, conn net.Conn) {
 	}
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
+	if s.reality != nil {
+		realityConn, err := streamconn.RealityServerConn(ctx, conn, *s.reality)
+		if err != nil {
+			return
+		}
+		conn = realityConn
+	}
 	sc := streamconn.New(conn, maxDatagram)
 
 	// Handshake. On any failure we just close — a prober gets nothing back,
@@ -424,15 +433,59 @@ func newStreamServerHub(ln net.Listener, hub *tunHub, cfg Config) *StreamServer 
 // *same* server when UDP is blocked. Each client must use a distinct inner
 // address. It returns when ctx is cancelled.
 func RunDualTunServer(ctx context.Context, udp *net.UDPConn, tcpLn net.Listener, dev tunDevice, cfg Config) error {
+	return RunDualTunServerWithReality(ctx, udp, tcpLn, dev, cfg, nil)
+}
+
+// RunDualTunServerWithReality serves UDP plus a REALITY-authenticated stream
+// listener. The existing entry point remains available for plain TCP/TLS.
+func RunDualTunServerWithReality(ctx context.Context, udp *net.UDPConn, tcpLn net.Listener, dev tunDevice, cfg Config, realityCfg *streamconn.RealityServerConfig) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	udpSrv := newMultiTunServerHub(udp, hub, cfg)
 	strSrv := newStreamServerHub(tcpLn, hub, cfg)
+	strSrv.reality = realityCfg
 	errs := make(chan namedRunError, 3)
 	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
 	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
 	go func() { errs <- namedRunError{"stream", strSrv.Run(runCtx)} }()
+	var first namedRunError
+	received := 0
+	select {
+	case <-ctx.Done():
+	case first = <-errs:
+		received = 1
+	}
+	cancel()
+	for received < 3 {
+		<-errs
+		received++
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if first.err == nil {
+		return fmt.Errorf("%s stopped unexpectedly", first.name)
+	}
+	return fmt.Errorf("%s: %w", first.name, first.err)
+}
+
+// RunDualTunUDPQUICServer serves the existing UDP wire alongside HTTP/3
+// CONNECT-UDP sessions on a separate UDP port. Both transports share one TUN
+// demultiplexer and the same authenticated Tsubasa stream session code.
+func RunDualTunUDPQUICServer(ctx context.Context, udp *net.UDPConn, quicAddr string, tlsConf *tls.Config, dev tunDevice, cfg Config) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	udpSrv := newMultiTunServerHub(udp, hub, cfg)
+	streamSrv := newStreamServerHub(nil, hub, cfg)
+	errs := make(chan namedRunError, 3)
+	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
+	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
+	go func() {
+		err := quicconn.Serve(runCtx, quicAddr, tlsConf, func(cctx context.Context, conn net.Conn) { streamSrv.serve(cctx, conn) })
+		errs <- namedRunError{"HTTP/3 QUIC", err}
+	}()
 	var first namedRunError
 	received := 0
 	select {
@@ -746,4 +799,11 @@ func StreamDialerControl(addr string, tlsConf *tls.Config, control func(network,
 		}
 		return tc, nil
 	}
+}
+
+// QUICStreamDialer opens a verified HTTP/3 CONNECT-UDP association and carries
+// the authenticated Tsubasa stream session in its datagrams.
+func QUICStreamDialer(addr, serverName string, control func(network, address string, c syscall.RawConn) error) func(context.Context) (net.Conn, error) {
+	tlsConf := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: serverName, NextProtos: []string{"h3"}}
+	return func(ctx context.Context) (net.Conn, error) { return quicconn.Dial(ctx, addr, tlsConf, control) }
 }

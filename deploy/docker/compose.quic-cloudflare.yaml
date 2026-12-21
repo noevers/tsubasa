@@ -1,0 +1,34 @@
+# Cloudflare DNS-01 QUIC deployment. deploy.sh performs initial issuance before
+# Compose starts; this sidecar retries renewal every 12 hours thereafter.
+services:
+  tsubasa-tun:
+    command:
+      - -mode
+      - server
+      - -listen
+      - :${TSUBASA_PORT:-15300}
+      - -quic-listen
+      - :${TSUBASA_QUIC_PORT:-443}
+      - -quic-cert
+      - /run/tsubasa-quic/live/${TSUBASA_QUIC_DOMAIN:?set TSUBASA_QUIC_DOMAIN}/fullchain.pem
+      - -quic-key
+      - /run/tsubasa-quic/live/${TSUBASA_QUIC_DOMAIN:?set TSUBASA_QUIC_DOMAIN}/privkey.pem
+      - -tun-addr
+      - 10.9.0.1/24
+      - -gateway
+      - -fec
+      - -obfs
+      - -streams
+    ports:
+      - "${TSUBASA_HOST_IP:-0.0.0.0}:${TSUBASA_QUIC_PORT:-443}:${TSUBASA_QUIC_PORT:-443}/udp"
+    volumes:
+      - "./generated/letsencrypt:/run/tsubasa-quic:ro"
+  certbot-renew:
+    image: certbot/dns-cloudflare
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - "while :; do certbot renew --non-interactive --dns-cloudflare --dns-cloudflare-credentials /run/secrets/cloudflare.ini --dns-cloudflare-propagation-seconds 30; sleep 12h; done"
+    volumes:
+      - "./generated/letsencrypt:/etc/letsencrypt"
+      - "./generated/cloudflare.ini:/run/secrets/cloudflare.ini:ro"
