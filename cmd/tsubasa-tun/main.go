@@ -98,6 +98,13 @@ func main() {
 	viaPassword := flag.String("via-password", "", "client: the password of the chain's first relay (prefer TSUBASA_VIA_PASSWORD)")
 	tcpCert := flag.String("tcp-cert", "", "server: PEM certificate for the TCP listener (with -tcp-key enables TLS; omit for plain TCP)")
 	tcpKey := flag.String("tcp-key", "", "server: PEM private key for the TCP listener")
+	quicListen := flag.String("quic-listen", "", "server: HTTP/3 CONNECT-UDP listener (UDP address, e.g. :443; requires -quic-cert and -quic-key)")
+	quicCert := flag.String("quic-cert", "", "server: PEM certificate for the HTTP/3 QUIC listener")
+	quicKey := flag.String("quic-key", "", "server: PEM private key for the HTTP/3 QUIC listener")
+	realityName := flag.String("reality-server-name", "", "server: SNI allowed for REALITY stream connections")
+	realityTarget := flag.String("reality-target", "", "server: host:port TLS fallback target for unauthenticated ClientHellos")
+	realityPrivateKey := flag.String("reality-private-key", "", "server: base64 X25519 private key for REALITY")
+	realityShortID := flag.String("reality-short-id", "", "server: 16-hex-digit REALITY short ID")
 	routes := flag.String("routes", "", "client: route these CIDRs through the tunnel, comma-separated (auto-reverted; '0.0.0.0/0' = full tunnel, pins the server IPs via the old gateway first; IPv6 ones too, '::/0' for all of it)")
 	password := flag.String("password", "", "PSK password (prefer TSUBASA_PASSWORD env)")
 	verbose := flag.Bool("v", false, "verbose logging")
@@ -126,6 +133,12 @@ func main() {
 		log.Printf("tsubasa-tun: %s", w)
 	}
 	if err := validateTCPFlags(*tcpListen, *tcpCert, *tcpKey); err != nil {
+		log.Fatal("tsubasa-tun: " + err.Error())
+	}
+	if err := validateQUICFlags(*mode, *quicListen, *quicCert, *quicKey, *tcpListen); err != nil {
+		log.Fatal("tsubasa-tun: " + err.Error())
+	}
+	if err := validateRealityFlags(*mode, *tcpListen, *tcpCert, *tcpKey, *realityName, *realityTarget, *realityPrivateKey, *realityShortID); err != nil {
 		log.Fatal("tsubasa-tun: " + err.Error())
 	}
 	if err := validateLookFlags(*look, *tcpCert); err != nil {
@@ -304,6 +317,9 @@ func main() {
 			listen: *listen, transport: *transport, idle: *idle, gateway: *gateway,
 			tunSubnet: tunSubnet, multi: *multi, tcpListen: *tcpListen,
 			tcpCert: *tcpCert, tcpKey: *tcpKey,
+			quicListen: *quicListen, quicCert: *quicCert, quicKey: *quicKey,
+			realityName: *realityName, realityTarget: *realityTarget,
+			realityPrivateKey: *realityPrivateKey, realityShortID: *realityShortID,
 		})
 		if err != nil && !errors.Is(err, context.Canceled) {
 			log.Fatalf("tsubasa-tun: %v", err)
@@ -388,10 +404,12 @@ func main() {
 }
 
 type tunServerOptions struct {
-	listen, transport, tunSubnet string
-	idle                         time.Duration
-	gateway, multi               bool
-	tcpListen, tcpCert, tcpKey   string
+	listen, transport, tunSubnet                                  string
+	idle                                                          time.Duration
+	gateway, multi                                                bool
+	tcpListen, tcpCert, tcpKey                                    string
+	quicListen, quicCert, quicKey                                 string
+	realityName, realityTarget, realityPrivateKey, realityShortID string
 }
 
 func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts tunServerOptions) error {
@@ -405,6 +423,20 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 	}
 	if !cfg.ClientToClient && (opts.multi || opts.tcpListen != "" || opts.transport == "auto") {
 		log.Print("tsubasa-tun: clients of this server are kept apart; -client-to-client lets them reach each other")
+	}
+	if opts.quicListen != "" {
+		udpConn, err := relay.ListenPorts(opts.listen, false)
+		if err != nil {
+			return fmt.Errorf("UDP listen: %w", err)
+		}
+		defer udpConn.Close()
+		cert, err := tls.LoadX509KeyPair(opts.quicCert, opts.quicKey)
+		if err != nil {
+			return fmt.Errorf("HTTP/3 QUIC certificate: %w", err)
+		}
+		tlsConf := &tls.Config{MinVersion: tls.VersionTLS13, NextProtos: []string{"h3"}, Certificates: []tls.Certificate{cert}}
+		log.Printf("tsubasa-tun server: UDP %s + HTTP/3 CONNECT-UDP %s | %s -> kernel | gateway=%v", udpConn.LocalAddr(), opts.quicListen, dev.Name(), opts.gateway)
+		return relay.RunDualTunUDPQUICServer(ctx, udpConn, opts.quicListen, tlsConf, dev, cfg)
 	}
 	if opts.tcpListen != "" {
 		udpConn, err := relay.ListenPorts(opts.listen, false)
@@ -434,9 +466,13 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 			return fmt.Errorf("TCP listen: %w", err)
 		}
 		defer tcpLn.Close()
-		log.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v) | %s -> kernel | gateway=%v",
-			opts.listen, opts.tcpListen, opts.tcpCert != "", dev.Name(), opts.gateway)
-		return relay.RunDualTunServer(ctx, udpConn, tcpLn, dev, cfg)
+		var realityCfg *streamconn.RealityServerConfig
+		if opts.realityName != "" {
+			realityCfg = &streamconn.RealityServerConfig{ServerName: opts.realityName, Target: opts.realityTarget, PrivateKey: opts.realityPrivateKey, ShortID: opts.realityShortID}
+		}
+		log.Printf("tsubasa-tun dual server: UDP %s + TCP %s (tls=%v reality=%v) | %s -> kernel | gateway=%v",
+			opts.listen, opts.tcpListen, opts.tcpCert != "", realityCfg != nil, dev.Name(), opts.gateway)
+		return relay.RunDualTunServerWithReality(ctx, udpConn, tcpLn, dev, cfg, realityCfg)
 	}
 	if opts.transport == "auto" {
 		udpConn, err := relay.ListenPorts(opts.listen, false)
@@ -510,4 +546,40 @@ func chainPSK(flagValue, env string) []byte {
 		return nil
 	}
 	return crypto.DerivePSK(pw)
+}
+
+func validateQUICFlags(mode, listen, cert, key, tcpListen string) error {
+	if listen == "" {
+		if cert != "" || key != "" {
+			return fmt.Errorf("-quic-cert/-quic-key require -quic-listen")
+		}
+		return nil
+	}
+	if mode != "server" {
+		return fmt.Errorf("-quic-listen is for server mode")
+	}
+	if tcpListen != "" {
+		return fmt.Errorf("-quic-listen cannot be combined with -tcp-listen")
+	}
+	if cert == "" || key == "" {
+		return fmt.Errorf("-quic-listen requires -quic-cert and -quic-key")
+	}
+	if _, _, err := net.SplitHostPort(listen); err != nil {
+		return fmt.Errorf("invalid -quic-listen address: %w", err)
+	}
+	return nil
+}
+
+func validateRealityFlags(mode, tcpListen, tcpCert, tcpKey, name, target, privateKey, shortID string) error {
+	provided := name != "" || target != "" || privateKey != "" || shortID != ""
+	if !provided {
+		return nil
+	}
+	if mode != "server" || tcpListen == "" {
+		return fmt.Errorf("REALITY options require server mode and -tcp-listen")
+	}
+	if tcpCert != "" || tcpKey != "" {
+		return fmt.Errorf("REALITY cannot be combined with -tcp-cert/-tcp-key")
+	}
+	return streamconn.ValidateRealityServer(streamconn.RealityServerConfig{ServerName: name, Target: target, PrivateKey: privateKey, ShortID: shortID})
 }

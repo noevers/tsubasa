@@ -18,6 +18,7 @@ import (
 	"github.com/AFK-in-RL/tsubasa/crypto"
 	"github.com/AFK-in-RL/tsubasa/internal/mimic"
 	"github.com/AFK-in-RL/tsubasa/link"
+	"github.com/AFK-in-RL/tsubasa/quicconn"
 	"github.com/AFK-in-RL/tsubasa/sizing"
 	"github.com/AFK-in-RL/tsubasa/streamconn"
 )
@@ -217,8 +218,9 @@ type StreamServer struct {
 	siteAddr    atomic.Pointer[string] // the look's site as an address, once its name has been looked up
 	newUpstream func(context.Context, uint32) (upConn, error)
 	cfg         Config
-	hub         *tunHub       // dual UDP+TCP mode: share one TUN demuxer with the UDP server
+	hub         *tunHub       // dual UDP+stream mode: share one TUN demuxer with the UDP server
 	beat        time.Duration // keepalive interval override (see startStreamPulse); tests set it
+	reality     *streamconn.RealityServerConfig
 
 	connMu sync.Mutex
 	conns  map[*countConn]*serverKey // the sessions open, by the key each was made under (users.go)
@@ -287,6 +289,13 @@ func (s *StreamServer) serve(ctx context.Context, raw net.Conn) {
 	defer conn.Close()
 	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stopCancel()
+	if s.reality != nil {
+		realityConn, err := streamconn.RealityServerConn(ctx, conn, *s.reality)
+		if err != nil {
+			return
+		}
+		conn = realityConn
+	}
 	if err := conn.SetDeadline(time.Now().Add(streamHandshakeTimeout)); err != nil {
 		return
 	}
@@ -549,11 +558,51 @@ func newStreamServerHub(ln net.Listener, hub *tunHub, cfg Config) *StreamServer 
 // address. udp is a socket or the sockets of a range of ports (ListenPorts).
 // It returns when ctx is cancelled.
 func RunDualTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, dev tunDevice, cfg Config) error {
+	return RunDualTunServerWithReality(ctx, udp, tcpLn, dev, cfg, nil)
+}
+
+// RunDualTunUDPQUICServer serves the UDP wire alongside HTTP/3 CONNECT-UDP.
+func RunDualTunUDPQUICServer(ctx context.Context, udp *net.UDPConn, quicAddr string, tlsConf *tls.Config, dev tunDevice, cfg Config) error {
+	hub := newTunHub(dev)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	udpSrv := newMultiTunServerHub(udp, hub, cfg)
+	streamSrv := newStreamServerHub(nil, hub, cfg)
+	errs := make(chan namedRunError, 3)
+	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
+	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
+	go func() {
+		errs <- namedRunError{"HTTP/3 QUIC", quicconn.Serve(runCtx, quicAddr, tlsConf, func(cctx context.Context, conn net.Conn) { streamSrv.serve(cctx, conn) })}
+	}()
+	var first namedRunError
+	received := 0
+	select {
+	case <-ctx.Done():
+	case first = <-errs:
+		received = 1
+	}
+	cancel()
+	for received < 3 {
+		<-errs
+		received++
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if first.err == nil {
+		return fmt.Errorf("%s stopped unexpectedly", first.name)
+	}
+	return fmt.Errorf("%s: %w", first.name, first.err)
+}
+
+// RunDualTunServerWithReality serves UDP plus a stream listener authenticated with REALITY.
+func RunDualTunServerWithReality(ctx context.Context, udp packetWire, tcpLn net.Listener, dev tunDevice, cfg Config, realityCfg *streamconn.RealityServerConfig) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	udpSrv := newMultiTunServerHub(udp, hub, cfg)
 	strSrv := newStreamServerHub(tcpLn, hub, cfg)
+	strSrv.reality = realityCfg
 	alsoCarried(runCtx, hub, cfg)
 	errs := make(chan namedRunError, 3)
 	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
@@ -931,6 +980,12 @@ func StreamDialerControl(addr string, tlsConf *tls.Config, control func(network,
 		}
 		return tc, nil
 	}
+}
+
+// QUICStreamDialer opens a verified HTTP/3 CONNECT-UDP association.
+func QUICStreamDialer(addr, serverName string, control func(network, address string, c syscall.RawConn) error) func(context.Context) (net.Conn, error) {
+	tlsConf := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: serverName, NextProtos: []string{"h3"}}
+	return func(ctx context.Context) (net.Conn, error) { return quicconn.Dial(ctx, addr, tlsConf, control) }
 }
 
 // How long a stranger's connection is given to reach the site, how long it may

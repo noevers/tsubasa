@@ -15,5 +15,13 @@ services:
       - -fec
       - -obfs
       - -streams
+      - -reality-server-name
+      - ${TSUBASA_REALITY_SERVER_NAME:-}
+      - -reality-target
+      - ${TSUBASA_REALITY_TARGET:-}
+      - -reality-private-key
+      - ${TSUBASA_REALITY_PRIVATE_KEY:-}
+      - -reality-short-id
+      - ${TSUBASA_REALITY_SHORT_ID:-}
     ports:
       - "${TSUBASA_HOST_IP:-0.0.0.0}:${TSUBASA_PORT:-15300}:${TSUBASA_PORT:-15300}/tcp"

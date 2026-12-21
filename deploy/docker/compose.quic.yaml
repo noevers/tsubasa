@@ -1,0 +1,25 @@
+# Optional HTTP/3 CONNECT-UDP listener on a separate UDP port.
+services:
+  tsubasa-tun:
+    command:
+      - -mode
+      - server
+      - -listen
+      - :${TSUBASA_PORT:-15300}
+      - -quic-listen
+      - :${TSUBASA_QUIC_PORT:-443}
+      - -quic-cert
+      - /run/tsubasa-quic/tls.crt
+      - -quic-key
+      - /run/tsubasa-quic/tls.key
+      - -tun-addr
+      - 10.9.0.1/24
+      - -gateway
+      - -fec
+      - -obfs
+      - -streams
+    ports:
+      - "${TSUBASA_HOST_IP:-0.0.0.0}:${TSUBASA_QUIC_PORT:-443}:${TSUBASA_QUIC_PORT:-443}/udp"
+    volumes:
+      - "${TSUBASA_QUIC_CERT:?set TSUBASA_QUIC_CERT to the host certificate path}:/run/tsubasa-quic/tls.crt:ro"
+      - "${TSUBASA_QUIC_KEY:?set TSUBASA_QUIC_KEY to the host private key path}:/run/tsubasa-quic/tls.key:ro"
