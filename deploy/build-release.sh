@@ -98,6 +98,15 @@ for target in "${targets[@]}"; do
 		go run ./gui/tool/checkicons "$PANEL_DIR"
 		cp -r "$PANEL_DIR"/. "$out/"
 	fi
+	if [ "$os" = windows ]; then
+		if [ -z "${WINTUN_DLL:-}" ] || [ ! -f "$WINTUN_DLL" ] ||
+			[ -z "${WINTUN_LICENSE:-}" ] || [ ! -f "$WINTUN_LICENSE" ]; then
+			echo "build-release: WINTUN_DLL and WINTUN_LICENSE are required for a Windows archive" >&2
+			exit 1
+		fi
+		cp "$WINTUN_DLL" "$out/wintun.dll"
+		cp "$WINTUN_LICENSE" "$out/WINTUN-LICENSE.txt"
+	fi
 	cp LICENSE NOTICE README.md README.ja.md CHANGELOG.md THREAT-MODEL.md PROTOCOL.md "$out/"
 	# The README links to these.
 	mkdir -p "$out/docs"

@@ -32,6 +32,25 @@ jobs:
         with:
           go-version: '1.27.5'
 
+      - name: the Wintun runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://www.wintun.net/builds/wintun-0.14.1.zip'
+          $sha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+          $zip = Join-Path $env:RUNNER_TEMP 'wintun.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'wintun-extracted'
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if ((Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant() -ne $sha256) {
+            throw 'Wintun archive SHA-256 mismatch'
+          }
+          Remove-Item -LiteralPath $extract -Recurse -Force -ErrorAction SilentlyContinue
+          Expand-Archive -LiteralPath $zip -DestinationPath $extract -Force
+          Copy-Item (Join-Path $extract 'wintun/bin/amd64/wintun.dll') (Join-Path $env:GITHUB_WORKSPACE 'wintun.dll')
+          Copy-Item (Join-Path $extract 'wintun/LICENSE.txt') (Join-Path $env:GITHUB_WORKSPACE 'WINTUN-LICENSE.txt')
+          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE 'wintun.dll'))) { throw 'wintun.dll was not extracted' }
+          if (!(Test-Path (Join-Path $env:GITHUB_WORKSPACE 'WINTUN-LICENSE.txt'))) { throw 'Wintun license was not extracted' }
+
       - name: version
         id: version
         shell: bash
@@ -49,6 +68,9 @@ jobs:
 
       - name: build the Windows archive
         shell: bash
+        env:
+          WINTUN_DLL: "${{ github.workspace }}/wintun.dll"
+          WINTUN_LICENSE: "${{ github.workspace }}/WINTUN-LICENSE.txt"
         run: ./deploy/build-release.sh "${{ steps.version.outputs.version }}" windows/amd64
 
       - name: publish the release
