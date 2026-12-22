@@ -562,12 +562,13 @@ func RunDualTunServer(ctx context.Context, udp packetWire, tcpLn net.Listener, d
 }
 
 // RunDualTunUDPQUICServer serves the UDP wire alongside HTTP/3 CONNECT-UDP.
-func RunDualTunUDPQUICServer(ctx context.Context, udp *net.UDPConn, quicAddr string, tlsConf *tls.Config, dev tunDevice, cfg Config) error {
+func RunDualTunUDPQUICServer(ctx context.Context, udp packetWire, quicAddr string, tlsConf *tls.Config, dev tunDevice, cfg Config) error {
 	hub := newTunHub(dev)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	udpSrv := newMultiTunServerHub(udp, hub, cfg)
 	streamSrv := newStreamServerHub(nil, hub, cfg)
+	alsoCarried(runCtx, hub, cfg)
 	errs := make(chan namedRunError, 3)
 	go func() { errs <- namedRunError{"TUN hub", hub.run(runCtx)} }()
 	go func() { errs <- namedRunError{"UDP", udpSrv.Run(runCtx)} }()
