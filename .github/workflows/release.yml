@@ -1,0 +1,64 @@
+name: release
+
+# Build the Windows release archive and publish it as a GitHub Release.
+# Triggered manually (workflow_dispatch) or by pushing a tag v*.
+#
+# The archive is built by deploy/build-release.sh, exactly as a local release
+# is: CGO-free static binaries, the licence and its notice, the third-party
+# licences, the READMEs, CHANGELOG and the example configs, plus
+# SHA256SUMS over the archives.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (defaults to version.Version)"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+
+      - name: version
+        id: version
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION="$(grep -oP 'Version = "\K[^"]+' version/version.go)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "release version: $VERSION"
+
+      - name: build the Windows archive
+        shell: bash
+        run: ./deploy/build-release.sh "${{ steps.version.outputs.version }}" windows/amd64
+
+      - name: publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          files: |
+            dist/tsubasa-${{ steps.version.outputs.version }}-windows-amd64.zip
+            dist/SHA256SUMS-${{ steps.version.outputs.version }}
+          draft: false
+          prerelease: ${{ contains(steps.version.outputs.version, 'rc') }}
+          generate_release_notes: true
