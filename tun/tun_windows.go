@@ -66,6 +66,7 @@ type Device struct {
 	name          string
 	deadline      atomic.Int64 // read deadline as unix-nanos, 0 = none
 	closed        atomic.Bool
+	ringFullDrops atomic.Uint64
 	life          sync.RWMutex // keeps session/events alive across Read and Write
 	mu            sync.Mutex   // serializes packet-ring operations
 }
@@ -195,6 +196,7 @@ func (d *Device) Write(p []byte) (int, error) {
 	r1, _, e := procAllocateSendPacket.Call(d.session, uintptr(len(p)))
 	if r1 == 0 {
 		if isErrno(e, windows.ERROR_BUFFER_OVERFLOW) {
+			d.ringFullDrops.Add(1)
 			return len(p), nil // ring full: drop
 		}
 		return 0, fmt.Errorf("tun: wintun allocate: %w", e)
@@ -203,6 +205,9 @@ func (d *Device) Write(p []byte) (int, error) {
 	procSendPacket.Call(d.session, r1)
 	return len(p), nil
 }
+
+// RingFullDrops counts packets discarded because Wintun's send ring was full.
+func (d *Device) RingFullDrops() uint64 { return d.ringFullDrops.Load() }
 
 func copyFromRing(dst []byte, src uintptr, n uint32) int {
 	if int(n) > len(dst) {
