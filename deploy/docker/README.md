@@ -50,6 +50,44 @@ bash deploy/docker/deploy.sh --server-address YOUR_SERVER_IP --tcp-fallback --co
 The share link generated for this mode uses TCP directly so it can be pasted
 into the GUI without editing advanced settings.
 
+### UDP reachability checks
+
+The deploy script checks whether UDP actually works before and after it starts
+the service. A cloud provider that blocks UDP, or a host firewall that drops
+the port, otherwise looks like a client stuck in "handshake timeout":
+
+1. **Outbound UDP from the server** — a STUN request to a public server must
+   receive a reply. This fails when the provider blocks UDP egress.
+2. **Inbound UDP to the server** — before Compose starts the container, the
+   script binds the chosen UDP port with a temporary echo and asks
+   `check-host.net` to probe it from three locations. A reply proves the
+   cloud security group, host firewall and provider inbound rules pass that
+   port. This step is skipped when the port is already in use, which is the
+   normal case on a redeploy.
+3. **Real Tsubasa handshake** — after the container is running, the script runs
+   `tsubasa-tun -mode probe` inside the built image over UDP and, with
+   `--tcp-fallback`, over TCP. This checks the deployed listener, password and
+   obfuscation settings end to end. REALITY deployments skip the TCP probe
+   because that listener needs client-side node parameters.
+
+If a check reports that UDP is blocked, either allow the UDP port in the cloud
+security group and host firewall, or redeploy with `--tcp-fallback` so clients
+can fall back to TCP. Pass `--no-udp-check` to skip all three checks, or
+`--udp-check` to force them back on.
+
+The same handshake check is available by hand, for example to test a remote
+server from your own machine:
+
+```sh
+TSUBASA_PASSWORD='YOUR_PASSWORD' tsubasa-tun \
+  -mode probe -server SERVER_IP:15300 -obfs -obfs-prefix tls
+```
+
+`-mode probe` prints `handshake OK (udp) -> SERVER_IP:15300, round trip ...`
+and exits non-zero on a wrong password, a blocked port or a missing reply. It
+does not create a TUN device or open a tunnel, so it needs no administrator
+rights; add `-transport tcp` to test the TCP listener.
+
 To deploy a persistent REALITY stream listener, provide the public TLS site's
 SNI and fallback address. `--reality` implies `--tcp-fallback`, generates an
 X25519 key pair and short ID on first use, and saves all REALITY values in the

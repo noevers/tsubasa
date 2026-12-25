@@ -25,6 +25,7 @@ TCP_FALLBACK=0
 REALITY=0
 QUIC=0
 QUIC_CLOUDFLARE=0
+UDP_CHECK=1
 QUIC_PORT=${TSUBASA_QUIC_PORT:-}
 QUIC_CERT=${TSUBASA_QUIC_CERT:-}
 QUIC_KEY=${TSUBASA_QUIC_KEY:-}
@@ -66,6 +67,8 @@ usage() {
   --acme-email EMAIL     Let's Encrypt 到期通知邮箱（可选）
   --server-ip IP         Cloudflare A 记录要指向的公网 IPv4
   --copy-config          部署成功后尝试复制完整客户端配置到剪贴板
+  --udp-check            部署前检测服务器出站 UDP、外部入站 UDP 是否放行（默认开启）
+  --no-udp-check         跳过 UDP 可达性检测
   --show-config          仅输出已生成的完整客户端配置
   --help                 显示帮助
 
@@ -186,6 +189,14 @@ while (($#)); do
       COPY_CONFIG=1
       shift
       ;;
+    --udp-check)
+      UDP_CHECK=1
+      shift
+      ;;
+    --no-udp-check)
+      UDP_CHECK=0
+      shift
+      ;;
     --show-config)
       [[ -f "$CLIENT_CONFIG" ]] || die "客户端配置尚未生成：$CLIENT_CONFIG"
       cat "$CLIENT_CONFIG"
@@ -274,6 +285,191 @@ persist_env_value() {
     return 0
   fi
   printf '%s=%s\n' "$key" "$value" >>"$ENV_FILE"
+}
+
+# --- UDP reachability checks -------------------------------------------------
+#
+# Three separate questions, because a "UDP works" answer from one does not
+# answer another:
+#   1. Can this host send UDP and receive the reply (STUN)? A cloud or ISP
+#      that blocks UDP outright fails here.
+#   2. Can a host on the internet reach this server's UDP port? A temporary
+#      echo binds the port before the container does, and check-host.net sends
+#      a datagram from several locations. A reply proves that the cloud
+#      security group, any host firewall and the provider's inbound UDP rules
+#      all pass that port. Only possible while the port is still free.
+#   3. Does the deployed tsubasa-tun accept a real handshake with this
+#      password and obfuscation? Run from the built image after it starts.
+
+# check_outbound_udp: 0 reachable, 1 failed, 2 skipped (no python3).
+check_outbound_udp() {
+  command -v python3 >/dev/null 2>&1 || return 2
+  python3 - <<'PY'
+import secrets, socket, struct, sys
+
+cookie = 0x2112A442
+transaction = secrets.token_bytes(12)
+request = struct.pack("!HHI", 0x0001, 0, cookie) + transaction
+try:
+    info = socket.getaddrinfo("stun.l.google.com", 19302, type=socket.SOCK_DGRAM)[0]
+    family, socktype, proto, _, address = info
+    with socket.socket(family, socktype, proto) as sock:
+        sock.settimeout(5)
+        sock.sendto(request, address)
+        response, _ = sock.recvfrom(2048)
+    if len(response) < 20:
+        raise ValueError("回复太短")
+    msg_type, _, got_cookie = struct.unpack("!HHI", response[:8])
+    if msg_type != 0x0101 or got_cookie != cookie or response[8:20] != transaction:
+        raise ValueError("不是有效的 STUN 回复")
+except Exception as exc:
+    print(f"   出站 UDP 失败：{exc}")
+    sys.exit(1)
+print("   出站 UDP 正常：STUN 已收到回复")
+PY
+}
+
+# check_inbound_udp HOST PORT: 0 reachable, 1 blocked/unreachable, 2 skipped.
+# HOST must be the public address clients use; PORT must still be free.
+check_inbound_udp() {
+  local host=$1 port=$2
+  command -v python3 >/dev/null 2>&1 || { echo "   入站 UDP 跳过：未找到 python3"; return 2; }
+  command -v curl >/dev/null 2>&1 || { echo "   入站 UDP 跳过：未找到 curl"; return 2; }
+  if [[ "$HOST_IP" == "127.0.0.1" || "$HOST_IP" == "::1" ]]; then
+    echo "   入站 UDP 跳过：服务只监听本机（$HOST_IP）"
+    return 2
+  fi
+  local bind_addr=$HOST_IP
+  if [[ "$bind_addr" == "0.0.0.0" || -z "$bind_addr" ]]; then bind_addr=0.0.0.0; fi
+  local echo_script
+  echo_script=$(mktemp)
+  cat >"$echo_script" <<'PY'
+import socket, sys
+bind, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind((bind, port))
+except OSError as exc:
+    print(f"端口 {port}/udp 已被占用（{exc}）")
+    sys.exit(3)
+s.settimeout(30)
+print("ready", flush=True)
+while True:
+    data, peer = s.recvfrom(4096)
+    s.sendto(data, peer)
+PY
+  local echo_pid='' echo_log
+  echo_log=$(mktemp)
+  timeout 45 python3 "$echo_script" "$bind_addr" "$port" >"$echo_log" 2>&1 &
+  echo_pid=$!
+  sleep 1
+  if ! kill -0 "$echo_pid" 2>/dev/null; then
+echo "   入站 UDP 跳过：$(tr '\n' ' ' <"$echo_log")"
+    rm -f "$echo_script" "$echo_log"
+    return 2
+  fi
+  local result rc=0
+  result=$(python3 - "$host" "$port" <<'PY'
+import json, sys, time, urllib.parse, urllib.request
+
+host, port = sys.argv[1], sys.argv[2]
+target = f"{host}:{port}"
+opener = urllib.request.build_opener()
+opener.addheaders = [("Accept", "application/json")]
+def get(url):
+    with opener.open(url, timeout=15) as r:
+        return json.load(r)
+try:
+    req = get("https://check-host.net/check-udp?host=" + urllib.parse.quote(target, safe=":.") + "&max_nodes=3")
+    rid = req.get("request_id")
+    if not rid:
+        raise RuntimeError("check-host 没有返回 request_id")
+    nodes = {}
+    deadline = time.time() + 40
+    while time.time() < deadline:
+        time.sleep(3)
+        data = get("https://check-host.net/check-result/" + rid)
+        if not isinstance(data, dict):
+            continue
+        nodes = data
+        if all(v is not None and not isinstance(v, dict) for v in nodes.values()) and nodes:
+            break
+except Exception as exc:
+    print(f"skip:{exc}")
+    sys.exit(2)
+
+ok, bad, pending = 0, 0, 0
+for node, entries in nodes.items():
+    if entries is None:
+        pending += 1
+        continue
+    if isinstance(entries, dict):
+        entries = [entries]
+    reachable = False
+    for e in entries or []:
+        if isinstance(e, dict) and isinstance(e.get("time"), (int, float)):
+            reachable = True
+    if reachable:
+        ok += 1
+    else:
+        bad += 1
+if ok == 0 and bad == 0:
+    print("skip:check-host 未返回结果")
+    sys.exit(2)
+print(f"{'ok' if ok else 'fail'}:{ok}:{bad}:{pending}")
+sys.exit(0 if ok else 1)
+PY
+  ) || rc=$?
+  kill "$echo_pid" 2>/dev/null || true
+  wait "$echo_pid" 2>/dev/null || true
+  rm -f "$echo_script" "$echo_log"
+  case "$result" in
+    ok:*)
+      IFS=: read -r _ ok bad pending <<<"$result"
+      echo "   入站 UDP 正常：外部节点收到回包（$ok 个成功${bad:+, $bad 个失败}）"
+      return 0
+      ;;
+    fail:*)
+      IFS=: read -r _ ok bad pending <<<"$result"
+      echo "   入站 UDP 失败：外部节点 $ok 个成功，$bad 个失败"
+      return 1
+      ;;
+    skip:*)
+      echo "   入站 UDP 跳过：${result#skip:}"
+      return 2
+      ;;
+    *)
+      if ((rc == 0)); then return 0; fi
+      echo "   入站 UDP 跳过：检测未完成"
+      return 2
+      ;;
+  esac
+}
+
+# probe_deployed HOST PORT: run a real tsubasa handshake from the running
+# container's image (compose's image listing can cache an older id).
+probe_deployed() {
+  local host=$1 port=$2 transport=${3:-udp}
+  local cid image_ref
+  cid=$(cd "$SCRIPT_DIR" && TSUBASA_HOST_IP="$HOST_IP" TSUBASA_PORT="$PORT" \
+    docker compose --env-file "$ENV_FILE" "${COMPOSE_FILES[@]}" ps -q tsubasa-tun 2>/dev/null | head -n1)
+  image_ref=''
+  if [[ -n "$cid" ]]; then
+    # .Image is a manifest-list digest under buildx attestations, which
+    # `docker run` cannot resolve; the image name always can.
+    image_ref=$(docker inspect --format '{{.Config.Image}}' "$cid" 2>/dev/null || true)
+  fi
+  [[ -n "$image_ref" ]] || { echo "   握手探测跳过：无法取得镜像名"; return 2; }
+  local -a args=(-mode probe -server "127.0.0.1:$port" -obfs -obfs-prefix tls)
+  if [[ "$transport" == "tcp" ]]; then args+=(-transport tcp); fi
+  local out
+  if out=$(timeout 20 docker run --rm --network host --env-file "$ENV_FILE" "$image_ref" "${args[@]}" 2>&1); then
+    echo "   握手探测正常（$transport）：${out##*probe: }"
+    return 0
+  fi
+  echo "   握手探测失败（$transport）：$out"
+  return 1
 }
 
 if [[ ! -e "$ENV_FILE" ]]; then
@@ -434,6 +630,23 @@ if ((QUIC_CLOUDFLARE)); then
   [[ -r "$QUIC_CERT" && -r "$QUIC_KEY" ]] || die "Certbot 没有生成预期证书：$QUIC_CERT"
 fi
 
+# The inbound check needs the UDP port still free, so it runs before Compose
+# starts the container. A redeploy with a running service skips it and relies
+# on the handshake probe after start instead.
+UDP_OUTBOUND_RC=2
+UDP_INBOUND_RC=2
+if ((UDP_CHECK)); then
+  log "检测 UDP 可达性（服务商/防火墙是否放行 UDP）"
+  UDP_OUTBOUND_RC=0
+  check_outbound_udp || UDP_OUTBOUND_RC=$?
+  UDP_INBOUND_RC=0
+  check_inbound_udp "$SERVER_ADDR" "$PORT" || UDP_INBOUND_RC=$?
+  if ((UDP_OUTBOUND_RC != 0 || UDP_INBOUND_RC == 1)); then
+    printf '\n注意：UDP 检测未全部通过。若服务商或防火墙拦截 UDP，客户端会卡在握手；\n'
+    printf '      可改用 --tcp-fallback 部署（客户端 transport=auto 会先试 UDP 再回退 TCP）。\n\n'
+  fi
+fi
+
 log "检查 Compose 配置"
 (
   cd "$SCRIPT_DIR"
@@ -473,6 +686,33 @@ done
 [[ -n "$container_id" ]] || die "Compose 没有创建 tsubasa-tun 容器"
 running=$(docker inspect --format '{{.State.Running}}' "$container_id" 2>/dev/null || true)
 [[ "$running" == true ]] || die "容器没有保持运行"
+
+if ((UDP_CHECK)); then
+  # The probes dial the published port from this host. A bind address of
+  # 0.0.0.0 is reached on loopback; a specific address on itself.
+  probe_host=$HOST_IP
+  if [[ "$probe_host" == "0.0.0.0" || "$probe_host" == "::" || -z "$probe_host" ]]; then probe_host=127.0.0.1; fi
+  log "验证已部署服务端的真实握手"
+  UDP_PROBE_RC=0
+  probe_deployed "$probe_host" "$PORT" udp || UDP_PROBE_RC=$?
+  if ((TCP_FALLBACK)) && (( !REALITY )); then
+    TCP_PROBE_RC=0
+    probe_deployed "$probe_host" "$PORT" tcp || TCP_PROBE_RC=$?
+  elif ((REALITY)); then
+    echo "   握手探测跳过（tcp）：REALITY 需要客户端节点参数，部署后用 yamabiko 验证"
+    TCP_PROBE_RC=2
+  else
+    TCP_PROBE_RC=2
+  fi
+  if ((UDP_OUTBOUND_RC == 1 || UDP_INBOUND_RC == 1)); then
+    printf '\nUDP 检测结论：服务商或防火墙未放行 UDP。\n'
+    if (( ! TCP_FALLBACK )); then
+      printf '请放行 UDP %s/udp，或重新执行 %s --tcp-fallback 启用 TCP 回退。\n' "$PORT" "$0"
+    fi
+  elif ((UDP_PROBE_RC != 0 && TCP_PROBE_RC != 0)); then
+    printf '\n注意：本机未完成真实握手，请检查容器日志：docker logs %s\n' "$container_id"
+  fi
+fi
 
 mkdir -p "$GENERATED_DIR"
 chmod 700 "$GENERATED_DIR"

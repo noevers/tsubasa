@@ -119,6 +119,146 @@ func TestRelayEchoEndToEnd(t *testing.T) {
 	}
 }
 
+// TestQUICLookKeepsDownstreamTrafficAcrossReconnect exercises the actual
+// QUIC-look wire (handshake plus short headers), not just DataShaper in
+// isolation.  The reconnect is deliberately made while traffic is flowing:
+// the old wire must drain, the new wire must become current, and replies from
+// the upstream must continue to reach the application.
+func TestQUICLookKeepsDownstreamTrafficAcrossReconnect(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:      crypto.DerivePSK("quic-look reconnect integration key, long enough"),
+		Look:     "quic",
+		LookName: "www.cloudflare.com",
+		MaxWire:  1452,
+		Policy:   sizing.Auto,
+		Idle:     30 * time.Second,
+	}
+
+	upstream := startEcho(ctx, t)
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	go NewServer(srvConn, upstream, cfg).Run(ctx)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, srvConn.LocalAddr().(*net.UDPAddr), cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("QUIC-look client start: %v", err)
+	}
+
+	app, err := net.DialUDP("udp", nil, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	setUDPBuffers(app)
+
+	for i := 0; i < 160; i++ {
+		if i == 40 {
+			// This creates a fresh UDP source port and uses the same
+			// make-before-break path as a liveness recovery.
+			cli.reconnect()
+		}
+		msg := make([]byte, 900)
+		binary.BigEndian.PutUint32(msg[:4], uint32(i))
+		for j := 4; j < len(msg); j++ {
+			msg[j] = byte(i + j)
+		}
+		if _, err := app.Write(msg); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		_ = app.SetReadDeadline(time.Now().Add(3 * time.Second))
+		got := make([]byte, maxDatagram)
+		n, err := app.Read(got)
+		if err != nil {
+			t.Fatalf("read reply %d: %v", i, err)
+		}
+		if !bytes.Equal(got[:n], msg) {
+			t.Fatalf("reply %d mismatch: got %d bytes", i, n)
+		}
+	}
+}
+
+// TestQUICLookCalibration exercises the combination used by the Windows TUN
+// client: QUIC-look short headers plus bidirectional wire-size calibration.
+func TestQUICLookCalibration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const dropLo, dropHi = 340, 540
+
+	cfg := Config{
+		PSK:       crypto.DerivePSK("quic-look calibration integration key, long enough"),
+		Look:      "quic",
+		LookName:  "www.cloudflare.com",
+		MaxWire:   1452,
+		Policy:    sizing.Auto,
+		Idle:      30 * time.Second,
+		Calibrate: true,
+		Calib:     calib.Settings{RoundTimeout: 100 * time.Millisecond, Interval: time.Hour},
+		FEC: FECConfig{
+			Enabled:       true,
+			MaxGen:        8,
+			MinRedundancy: 1,
+			FlushInterval: 20 * time.Millisecond,
+			AdaptInterval: 500 * time.Millisecond,
+		},
+	}
+
+	upstream := startEcho(ctx, t)
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	go NewServer(srvConn, upstream, cfg).Run(ctx)
+
+	tapConn := udpListen(t)
+	tap := &directionalLossyTap{
+		conn: tapConn, server: srvConn.LocalAddr().(*net.UDPAddr),
+		downLoss: 2, dropLo: dropLo, dropHi: dropHi,
+		rng: rand.New(rand.NewSource(20261223)),
+	}
+	go tap.run(ctx)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, tapConn.LocalAddr().(*net.UDPAddr), cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("QUIC-look calibrated client start: %v", err)
+	}
+
+	var win sizing.Window
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
+		win = cli.CurrentWindow()
+		if win.Hi > 0 {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if win.Lo != dropLo || win.Hi != dropHi {
+		t.Fatalf("QUIC-look calibration discovered wire window [%d,%d], want [%d,%d]", win.Lo, win.Hi, dropLo, dropHi)
+	}
+
+	app, err := net.DialUDP("udp", nil, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	msg := bytes.Repeat([]byte("Q"), 700)
+	if _, err := app.Write(msg); err != nil {
+		t.Fatal(err)
+	}
+	_ = app.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got := make([]byte, maxDatagram)
+	n, err := app.Read(got)
+	if err != nil {
+		t.Fatalf("read after QUIC-look calibration: %v", err)
+	}
+	if !bytes.Equal(got[:n], msg) {
+		t.Fatalf("QUIC-look calibration echo mismatch: got %d bytes", n)
+	}
+}
+
 // sizeTap is a transparent UDP proxy that records every datagram length passing
 // through it in either direction.
 type sizeTap struct {
@@ -1334,6 +1474,198 @@ func (tp *lossyTap) run(ctx context.Context) {
 		} else {
 			tp.client = from
 			_, _ = tp.conn.WriteToUDP(buf[:n], tp.server)
+		}
+	}
+}
+
+// directionalLossyTap drops independently configured client->server and
+// server->client datagrams. It is used for the one-way loss seen in the
+// Windows diagnostic log.
+type directionalLossyTap struct {
+	conn     *net.UDPConn
+	server   *net.UDPAddr
+	upLoss   int
+	downLoss int
+	dropLo   int
+	dropHi   int
+	rng      *rand.Rand
+	client   *net.UDPAddr
+}
+
+func (tp *directionalLossyTap) run(ctx context.Context) {
+	defer tp.conn.Close()
+	buf := make([]byte, maxDatagram)
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = tp.conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, from, err := tp.conn.ReadFromUDP(buf)
+		if err != nil {
+			continue
+		}
+		if tp.dropLo > 0 && n >= tp.dropLo && n <= tp.dropHi {
+			continue
+		}
+		fromServer := from.String() == tp.server.String()
+		loss := tp.upLoss
+		if fromServer {
+			loss = tp.downLoss
+		}
+		if tp.rng.Intn(100) < loss {
+			continue
+		}
+		if fromServer {
+			if tp.client != nil {
+				_, _ = tp.conn.WriteToUDP(buf[:n], tp.client)
+			}
+		} else {
+			tp.client = from
+			_, _ = tp.conn.WriteToUDP(buf[:n], tp.server)
+		}
+	}
+}
+
+// TestQUICLookFECHandlesDownstreamLoss checks the direction implicated by the
+// Windows report: client requests keep arriving, but some server replies do
+// not. It uses the real QUIC-look shaper and FEC, then verifies that the
+// session stays usable instead of falling into repeated silence/reconnects.
+func TestQUICLookFECHandlesDownstreamLoss(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:      crypto.DerivePSK("quic-look downstream loss integration key, long enough"),
+		Look:     "quic",
+		LookName: "www.cloudflare.com",
+		MaxWire:  1452,
+		Policy:   sizing.Auto,
+		Idle:     30 * time.Second,
+		FEC: FECConfig{
+			Enabled:       true,
+			MaxGen:        8,
+			MinRedundancy: 3,
+			FlushInterval: 20 * time.Millisecond,
+			AdaptInterval: 300 * time.Millisecond,
+		},
+	}
+
+	upstream := startEcho(ctx, t)
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	go NewServer(srvConn, upstream, cfg).Run(ctx)
+
+	tapConn := udpListen(t)
+	tap := &directionalLossyTap{
+		conn: tapConn, server: srvConn.LocalAddr().(*net.UDPAddr),
+		upLoss: 0, downLoss: 3, rng: rand.New(rand.NewSource(77)),
+	}
+	go tap.run(ctx)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, tapConn.LocalAddr().(*net.UDPAddr), cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("QUIC-look client start: %v", err)
+	}
+
+	app, err := net.DialUDP("udp", nil, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	setUDPBuffers(app)
+
+	const nPackets = 320
+	for i := 0; i < nPackets; i++ {
+		msg := make([]byte, 700)
+		binary.BigEndian.PutUint32(msg[:4], uint32(i))
+		for j := 4; j < len(msg); j++ {
+			msg[j] = byte(i + j)
+		}
+		if _, err := app.Write(msg); err != nil {
+			t.Fatalf("write %d: %v", i, err)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	seen := make(map[uint32]bool, nPackets)
+	buf := make([]byte, maxDatagram)
+	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline) && len(seen) < nPackets; {
+		_ = app.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		n, err := app.Read(buf)
+		if err != nil {
+			continue
+		}
+		if n >= 4 {
+			seen[binary.BigEndian.Uint32(buf[:4])] = true
+		}
+	}
+	if len(seen) < nPackets*9/10 {
+		t.Fatalf("QUIC-look downstream loss delivered %d/%d replies", len(seen), nPackets)
+	}
+}
+
+// TestQUICLookSurvivesHighRTT keeps the roughly 200 ms round trip reported by
+// the Windows client in the loop. It guards against a QUIC-look-specific timer
+// path declaring the session silent merely because replies arrive late.
+func TestQUICLookSurvivesHighRTT(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfg := Config{
+		PSK:      crypto.DerivePSK("quic-look high-rtt integration key, long enough"),
+		Look:     "quic",
+		LookName: "www.cloudflare.com",
+		MaxWire:  1452,
+		Policy:   sizing.Auto,
+		Idle:     30 * time.Second,
+		FEC: FECConfig{
+			Enabled:       true,
+			MaxGen:        8,
+			MinRedundancy: 1,
+			FlushInterval: 20 * time.Millisecond,
+			AdaptInterval: 500 * time.Millisecond,
+		},
+	}
+
+	upstream := startEcho(ctx, t)
+	srvConn := udpListen(t)
+	defer srvConn.Close()
+	go NewServer(srvConn, upstream, cfg).Run(ctx)
+
+	tapConn := udpListen(t)
+	tap := &delayTap{conn: tapConn, server: srvConn.LocalAddr().(*net.UDPAddr), delay: 110 * time.Millisecond}
+	go tap.run(ctx)
+
+	localConn := udpListen(t)
+	defer localConn.Close()
+	cli := NewClient(localConn, tapConn.LocalAddr().(*net.UDPAddr), cfg, 0)
+	if err := cli.Start(ctx); err != nil {
+		t.Fatalf("QUIC-look high-rtt client start: %v", err)
+	}
+
+	app, err := net.DialUDP("udp", nil, localConn.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	setUDPBuffers(app)
+
+	for i := 0; i < 80; i++ {
+		msg := make([]byte, 600)
+		binary.BigEndian.PutUint32(msg[:4], uint32(i))
+		if _, err := app.Write(msg); err != nil {
+			t.Fatalf("high-rtt write %d: %v", i, err)
+		}
+		_ = app.SetReadDeadline(time.Now().Add(4 * time.Second))
+		got := make([]byte, maxDatagram)
+		n, err := app.Read(got)
+		if err != nil {
+			t.Fatalf("high-rtt read %d: %v", i, err)
+		}
+		if !bytes.Equal(got[:n], msg) {
+			t.Fatalf("high-rtt reply %d mismatch", i)
 		}
 	}
 }

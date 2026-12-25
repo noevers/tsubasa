@@ -49,7 +49,7 @@ import (
 
 func main() {
 	cfgPath := flag.String("config", "", "load settings from a TOML/INI file (keys = flag names; CLI flags override)")
-	mode := flag.String("mode", "", "client | server (required)")
+	mode := flag.String("mode", "", "client | server | probe (required). probe dials -server with the given password, obfuscation and transport, completes one real handshake, prints the round trip and exits; it opens no TUN and needs no root, so a deployment can check itself")
 	listen := flag.String("listen", ":15300", "server: address to listen on. HOST:FIRST-LAST listens on a range of ports (64 at most) as one: a client of this build then tries flows to any of them over UDP and keeps, for each way, the ones that lose least, and makes a new session on one that answers when its port stops answering (fake-TCP too)")
 	server := flag.String("server", "", "client: tsubasa-tun server address(es), comma-separated for failover")
 	ifname := flag.String("tun", "tsub0", "TUN interface name")
@@ -143,6 +143,19 @@ func main() {
 	}
 	if err := validateLookFlags(*look, *tcpCert); err != nil {
 		log.Fatal("tsubasa-tun: " + err.Error())
+	}
+	if *mode == "probe" {
+		pw, err := relay.Password(*password)
+		if err != nil {
+			log.Fatalf("tsubasa-tun: %v", err)
+		}
+		if err := runProbe(context.Background(), probeOptions{
+			server: *server, password: pw, transport: *transport,
+			obfs: *obfsOn, obfsPrefix: *obfsPrefix, look: *look, lookName: *lookName, mtu: *mtu,
+		}); err != nil {
+			log.Fatalf("tsubasa-tun probe: %v", err)
+		}
+		return
 	}
 	if *tunAddr == "" {
 		log.Fatal("tsubasa-tun: -tun-addr is required (e.g. 10.9.0.1/24)")
@@ -502,8 +515,16 @@ func runTunServer(ctx context.Context, dev *tun.Device, cfg relay.Config, opts t
 }
 
 func validateTransportFlags(mode, transport, tcpListen string) error {
-	if mode != "client" && mode != "server" {
-		return fmt.Errorf("-mode must be client or server")
+	if mode != "client" && mode != "server" && mode != "probe" {
+		return fmt.Errorf("-mode must be client, server or probe")
+	}
+	if mode == "probe" {
+		switch transport {
+		case "", "udp", "tcp":
+			return nil
+		default:
+			return fmt.Errorf("-mode probe supports -transport udp or tcp, not %q", transport)
+		}
 	}
 	switch transport {
 	case "udp", "faketcp", "auto":
