@@ -50,7 +50,27 @@ bash deploy/docker/deploy.sh --server-address YOUR_SERVER_IP --tcp-fallback --co
 The share link generated for this mode uses TCP directly so it can be pasted
 into the GUI without editing advanced settings.
 
-### UDP reachability checks
+To deploy a persistent REALITY stream listener, provide the public TLS site's
+SNI and fallback address. `--reality` implies `--tcp-fallback`, generates an
+X25519 key pair and short ID on first use, and saves all REALITY values in the
+private `server.env` file so restarts keep the same client credentials:
+
+```sh
+bash deploy/docker/deploy.sh \
+  --server-address YOUR_SERVER_IP \
+  --reality \
+  --reality-server-name www.example.com \
+  --reality-target www.example.com:443
+```
+
+The script generates `deploy/docker/generated/yamabiko.toml` with a REALITY
+node and `deploy/docker/generated/tsubasa.share-link` for the GUI. Keep both
+private because they contain client credentials. Allow TCP and UDP on the
+chosen port in the host and cloud firewalls. The fallback target must accept
+TLS and match the configured SNI. REALITY uses the TCP stream listener; the
+normal UDP listener stays available to ordinary nodes.
+
+## UDP reachability checks
 
 The deploy script checks whether UDP actually works before and after it starts
 the service. A cloud provider that blocks UDP, or a host firewall that drops
@@ -87,26 +107,6 @@ TSUBASA_PASSWORD='YOUR_PASSWORD' tsubasa-tun \
 and exits non-zero on a wrong password, a blocked port or a missing reply. It
 does not create a TUN device or open a tunnel, so it needs no administrator
 rights; add `-transport tcp` to test the TCP listener.
-
-To deploy a persistent REALITY stream listener, provide the public TLS site's
-SNI and fallback address. `--reality` implies `--tcp-fallback`, generates an
-X25519 key pair and short ID on first use, and saves all REALITY values in the
-private `server.env` file so restarts keep the same client credentials:
-
-```sh
-bash deploy/docker/deploy.sh \
-  --server-address YOUR_SERVER_IP \
-  --reality \
-  --reality-server-name www.example.com \
-  --reality-target www.example.com:443
-```
-
-The script generates `deploy/docker/generated/yamabiko.toml` with a REALITY
-node and `deploy/docker/generated/tsubasa.share-link` for the GUI. Keep both
-private because they contain client credentials. Allow TCP and UDP on the
-chosen port in the host and cloud firewalls. The fallback target must accept
-TLS and match the configured SNI. REALITY uses the TCP stream listener; the
-normal UDP listener stays available to ordinary nodes.
 
 ## Optional QUIC / HTTP/3 transport
 
