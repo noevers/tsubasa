@@ -334,7 +334,6 @@ PY
 check_inbound_udp() {
   local host=$1 port=$2
   command -v python3 >/dev/null 2>&1 || { echo "   入站 UDP 跳过：未找到 python3"; return 2; }
-  command -v curl >/dev/null 2>&1 || { echo "   入站 UDP 跳过：未找到 curl"; return 2; }
   if [[ "$HOST_IP" == "127.0.0.1" || "$HOST_IP" == "::1" ]]; then
     echo "   入站 UDP 跳过：服务只监听本机（$HOST_IP）"
     return 2
@@ -365,7 +364,7 @@ PY
   echo_pid=$!
   sleep 1
   if ! kill -0 "$echo_pid" 2>/dev/null; then
-echo "   入站 UDP 跳过：$(tr '\n' ' ' <"$echo_log")"
+    echo "   入站 UDP 跳过：$(tr '\n' ' ' <"$echo_log")"
     rm -f "$echo_script" "$echo_log"
     return 2
   fi
